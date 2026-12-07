@@ -249,7 +249,31 @@ const getActive=()=>{
 };
 const setActive=v=>{const safe=safeBakeRecord(v);if(safe)localStorage.setItem(activeKey(),JSON.stringify(safe));else localStorage.removeItem(activeKey());if(user){const d=local();d.activeBake=safe;save(d)}};
 let screenWakeLock=null;
-const timerKey=()=>{const b=getActive();return b?activeKey()+'-timer-'+(b.id||b.title)+'-'+b.index:null};function updateTimer(){const el=document.getElementById('timerDisplay'),key=timerKey();if(!el||!key)return;const end=Number(localStorage.getItem(key)||0);if(!end){const paused=Number(localStorage.getItem(key+'-paused')||0);el.textContent=paused?'Pausiert: '+Math.ceil(paused/60)+' Min. verbleibend':'Kein Timer aktiv';return}const left=Math.max(0,Math.ceil((end-Date.now())/1000));el.textContent=left?Math.floor(left/60)+' Min. '+String(left%60).padStart(2,'0')+' Sek. verbleibend':'Timer abgelaufen';if(!left){localStorage.removeItem(key);if('Notification' in window&&Notification.permission==='granted'){try{new Notification('Sauerteig Buddy',{body:'Dein Timer ist abgelaufen.'})}catch{}}}}setInterval(updateTimer,1000);
+const timerKeyFor=(b,index)=>b?activeKey()+'-timer-'+(b.id||b.title)+'-'+index:null;
+const timerKey=()=>{const b=getActive();return b?timerKeyFor(b,b.index):null};
+function updateTimer(){
+ if(document.hidden)return;
+ const active=getActive(),now=Date.now(),due=[];
+ for(const bake of [active,...getParked()]){
+  if(!bake)continue;
+  for(let i=0;i<bake.steps.length;i++){
+   const key=timerKeyFor(bake,i),end=Number(localStorage.getItem(key)||0);
+   if(!Number.isFinite(end)||end<=0||end>now)continue;
+   localStorage.removeItem(key);
+   localStorage.setItem(key+'-expired','1');
+   due.push((bake.title||'Backtag')+' · '+bake.steps[i].title);
+  }
+ }
+ // Foreground feedback for guest and signed-in bakes. System push is handled separately.
+ if(due.length)note('Timer abgelaufen: '+due.join('; '));
+ const el=document.getElementById('timerDisplay'),key=active&&timerKeyFor(active,active.index);
+ if(!el||!key)return;
+ const end=Number(localStorage.getItem(key)||0);
+ const left=Number.isFinite(end)&&end>now?Math.ceil((end-now)/1000):0;
+ const paused=Number(localStorage.getItem(key+'-paused')||0);
+ el.textContent=left?Math.floor(left/60)+' Min. '+String(left%60).padStart(2,'0')+' Sek. verbleibend':paused?'Pausiert: '+Math.ceil(paused/60)+' Min. verbleibend':localStorage.getItem(key+'-expired')?'Timer abgelaufen':'Kein Timer aktiv';
+}
+setInterval(updateTimer,1000);
 const parkedKey=()=>activeKey()+'-parallel';
 const getParked=()=>{
  try{
@@ -507,8 +531,8 @@ if(a==='stepSave'||a==='stepDelay'){
  b.steps=rescheduleRemaining(b.steps,b.index,delay,b.sleepFrom||'22:00',b.sleepTo||'07:00',{...b.constraints,logs:b.logs,occupied:getParked().flatMap(x=>x.steps.filter((s,i)=>s.active&&!x.logs?.[i]?.completedAt))});b.finish=b.steps.findLast(x=>x.title==='Brot herausnehmen und Garzustand prüfen')?.at||b.finish;setActive(b);if(b.remindersEnabled)await scheduleBakeReminders(cfg,token,user?.id,b);render();note('Zeitplan aktualisiert');return
 }
 if(a.startsWith('timerPreset:')){const value=Number(a.slice(12));if($('#timerMinutes'))$('#timerMinutes').value=value;return}
-if(a==='timerPause'){await cancelPush(cfg,token,user?.id,timerKey());const key=timerKey(),end=Number(localStorage.getItem(key)||0);if(end){localStorage.setItem(key+'-paused',String(Math.max(1,Math.ceil((end-Date.now())/1000))));localStorage.removeItem(key)}updateTimer();return}
-if(a==='timerResume'){const key=timerKey(),seconds=Number(localStorage.getItem(key+'-paused')||0);if(seconds){const end=Date.now()+seconds*1000;await schedulePush(cfg,token,user?.id,key,end);localStorage.setItem(key,String(end));localStorage.removeItem(key+'-paused')}updateTimer();return}
+if(a==='timerPause'){const key=timerKey();if(!key)return;const end=Number(localStorage.getItem(key)||0),seconds=Math.ceil((end-Date.now())/1000);if(seconds<=0){updateTimer();return}await cancelPush(cfg,token,user?.id,key);if(Number(localStorage.getItem(key)||0)===end){localStorage.setItem(key+'-paused',String(seconds));localStorage.removeItem(key);localStorage.removeItem(key+'-expired')}updateTimer();return}
+if(a==='timerResume'){const key=timerKey();if(!key)return;const seconds=Number(localStorage.getItem(key+'-paused')||0);if(seconds){const end=Date.now()+seconds*1000;await schedulePush(cfg,token,user?.id,key,end);localStorage.setItem(key,String(end));localStorage.removeItem(key+'-paused');localStorage.removeItem(key+'-expired')}updateTimer();return}
 if(a==='keepAwake'){if(!('wakeLock' in navigator))throw Error('Display-Wachhalten wird auf diesem Gerät nicht unterstützt');if(screenWakeLock){await screenWakeLock.release();screenWakeLock=null;note('Display-Wachhalten beendet')}else{screenWakeLock=await navigator.wakeLock.request('screen');note('Display bleibt nach Möglichkeit aktiv')}return}
 if(a==='pushWelcomeEnable'){
   // iOS requires permission to be requested inside this direct click.
@@ -521,8 +545,8 @@ if(a==='pushWelcomeLater'){document.getElementById('sourdough-first-push')?.remo
 if(a==='pushToggle'){if(!user)throw Error('Bitte zuerst anmelden.');const enabled=localStorage.getItem('sourdough-push-device-'+user.id);if(enabled){await disablePush(cfg,token,user.id);note('Push deaktiviert und Erinnerungen gelöscht.')}else{await enablePush(cfg,token,user.id);note('Push aktiviert. Erinnerungen können auch bei geschlossener App eintreffen; Zustellung kann sich verzögern.')}return}
 if(a==='timerNotify'){await enablePush(cfg,token,user?.id);note('Push aktiviert. Erinnerungen können auch bei geschlossener App eintreffen; Zustellung kann sich verzögern.');return}
 if(a==='pushDisable'){await disablePush(cfg,token,user?.id);note('Push deaktiviert und Erinnerungen gelöscht.');return}
-if(a==='timerStart'){const n=Number($('#timerMinutes')?.value);if(!Number.isInteger(n)||n<1||n>1440)throw Error('Bitte 1 bis 1440 Minuten wählen');const end=Date.now()+n*60000;await schedulePush(cfg,token,user?.id,timerKey(),end);localStorage.setItem(timerKey(),String(end));localStorage.removeItem(timerKey()+'-paused');updateTimer();return}
-if(a==='timerStop'){await cancelPush(cfg,token,user?.id,timerKey());if(timerKey()){localStorage.removeItem(timerKey());localStorage.removeItem(timerKey()+'-paused')}updateTimer();return}
+if(a==='timerStart'){const n=Number($('#timerMinutes')?.value);if(!Number.isInteger(n)||n<1||n>1440)throw Error('Bitte 1 bis 1440 Minuten wählen');const key=timerKey();if(!key)return;const end=Date.now()+n*60000;await schedulePush(cfg,token,user?.id,key,end);localStorage.setItem(key,String(end));localStorage.removeItem(key+'-paused');localStorage.removeItem(key+'-expired');updateTimer();return}
+if(a==='timerStop'){const key=timerKey();if(!key)return;const end=localStorage.getItem(key),paused=localStorage.getItem(key+'-paused');await cancelPush(cfg,token,user?.id,key);if(localStorage.getItem(key)===end&&localStorage.getItem(key+'-paused')===paused){localStorage.removeItem(key);localStorage.removeItem(key+'-paused');localStorage.removeItem(key+'-expired')}updateTimer();return}
 if(a.startsWith('switchBake:')){const i=Number(a.slice(11)),parked=getParked(),selected=parked.splice(i,1)[0];if(!selected)return;const active=getActive();if(active)parked.push(active);setActive(selected);setParked(parked);tab='backtag';render();return}
 if(a.startsWith('ingredientCheck:')){const b=getActive();if(!b)return;checkIngredient(b,decodeURIComponent(a.slice(16)));setActive(b);render();return}
 if(a==='backPrevious'||a==='backNext'||a.startsWith('backJump:')){const b=getActive();if(!b)throw Error('Kein Backtag vorhanden');if(a==='backPrevious')b.index=Math.max(0,b.index-1);if(a.startsWith('backJump:'))b.index=Math.max(0,Math.min(b.steps.length-1,Number(a.split(':')[1])));if(a==='backNext'){if(b.index===b.steps.length-1&&unfinishedWork(b).length)throw Error('Noch offene Arbeitsschritte: '+unfinishedWork(b).map(s=>s.title).join(', '));if(b.steps[b.index].title==='Teig mischen'&&pendingPreparations(b).length)throw Error('Zuerst Vorbereitungen abschließen: '+pendingPreparations(b).join(', '));if(incompletePhase(b,b.steps[b.index].title))throw Error('Bitte zuerst die Zutaten dieses Arbeitsschritts abhaken.');if(b.remindersEnabled)await cancelPush(cfg,token,user?.id,'bake-step-'+b.id+'-'+b.index);const completedAt=new Date().toISOString(),adjusted=adjustAfterCompletion(b,b.index,completedAt,getParked().flatMap(x=>x.steps.filter((s,i)=>s.active&&!x.logs?.[i]?.completedAt)));b.steps=adjusted.steps;b.scheduleWarning=adjusted.warning||'';b.finish=b.steps.findLast(x=>x.title==='Brot herausnehmen und Garzustand prüfen')?.at||b.finish;b.logs=b.logs||{};b.logs[b.index]={...b.logs[b.index],completedAt:b.logs[b.index]?.completedAt||completedAt};setActive(b);if(adjusted.delay&&b.remindersEnabled){try{await scheduleBakeReminders(cfg,token,user?.id,b)}catch{b.scheduleWarning='Plan angepasst. Erinnerungen konnten nicht aktualisiert werden; bitte erneut aktivieren.'}}if(b.scheduleWarning)note(b.scheduleWarning);if(b.index===b.steps.length-1){if(user){const d=local();d.history.push({title:b.title,date:new Date().toLocaleDateString('de-DE'),finishedAt:new Date().toISOString(),rating:null,flour:b.ingredients?.flours?.map(f=>f.name).join(', ')||null,hydration:b.ingredients?.waterBalance?.hydration??(b.ingredients?Math.round((b.ingredients.water+b.ingredients.starter.grams*(b.starterHydration||100)/(100+(b.starterHydration||100)))/(b.ingredients.flours.reduce((n,f)=>n+f.grams,0)+b.ingredients.starter.grams*100/(100+(b.starterHydration||100)))*1000)/10:null),plannedAt:b.finish,roomTemp:b.temperatures?.room??null,plannedStockHours:b.ingredients?.stock?.[0]??null,plannedProofHours:b.ingredients?.proof?.[0]??null,stepLogs:b.logs||{},...actualBakeDurations(b.steps,b.logs||{}),...recordedBakeSpan(b.logs)});save(d)}const parked=getParked();setActive(parked.pop()||null);setParked(parked);tab=getActive()?'backtag':'start';note('Backtag abgeschlossen');render();return}b.index++}setActive(b);render();return}
@@ -729,7 +753,7 @@ function finishInput(event){
  if(!event.target.closest('#planCard')||['finish','finishDay','finishTime','planReminders'].includes(id))return;
  refreshFinishOptions();
 }
-document.addEventListener('visibilitychange',()=>{if(!document.hidden&&$('#planCard'))refreshFinishOptions()});
+document.addEventListener('visibilitychange',()=>{if(document.hidden)return;updateTimer();if($('#planCard'))refreshFinishOptions()});
 document.addEventListener('input',finishInput);
 document.addEventListener('change',finishInput);
 document.addEventListener('change',event=>{
